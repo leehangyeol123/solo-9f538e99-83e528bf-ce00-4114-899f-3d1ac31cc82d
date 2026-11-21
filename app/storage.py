@@ -43,6 +43,7 @@ import shutil
 import sqlite3
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -98,6 +99,11 @@ class Publication:
     index_size: int
     package_count: int
     error: str | None = None
+    #: Epoch second that this publication was assigned as its HTTP
+    #: ``Last-Modified`` validator.  Validators are unique and strictly
+    #: increasing, so a date we emitted always identifies exactly one content
+    #: version - even when two publications happen within the same second.
+    last_modified: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -120,6 +126,11 @@ class FileLease:
     collection: POSIX keeps the inode alive even if the name is unlinked while
     the response is streaming. The descriptor is closed by the response's
     background task.
+
+    ``fixed`` marks the three mutable entry points (``Release``, ``Packages``
+    and ``Packages.gz``).  Their validators come from the publication journal
+    instead of the inode, so they survive a restart and never collide between
+    two publications in the same second.
     """
 
     fh: object
@@ -127,6 +138,7 @@ class FileLease:
     relpath: str
     last_modified: float
     etag: str
+    fixed: bool = False
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -174,6 +186,18 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _parse_created_at(value: str) -> int:
+    """Best-effort conversion of a journal timestamp to epoch seconds."""
+
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return 0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
+
+
 class Repository:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -207,7 +231,8 @@ class Repository:
                     index_size INTEGER NOT NULL,
                     package_count INTEGER NOT NULL,
                     packages_json TEXT NOT NULL,
-                    error TEXT
+                    error TEXT,
+                    last_modified INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS publication_files (
                     publication_id INTEGER NOT NULL REFERENCES publications(id),
@@ -217,7 +242,52 @@ class Repository:
                 );
                 """
             )
+            columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(publications)").fetchall()
+            }
+            if "last_modified" not in columns:
+                # Databases created before HTTP validators were journal-backed.
+                db.execute(
+                    "ALTER TABLE publications ADD COLUMN "
+                    "last_modified INTEGER NOT NULL DEFAULT 0"
+                )
+            self._backfill_last_modified(db)
         self.reconcile()
+
+    def _backfill_last_modified(self, db: sqlite3.Connection) -> None:
+        """Give every pre-existing row a distinct, monotonic ``Last-Modified``.
+
+        HTTP dates have one-second resolution, so two publications that
+        happen inside the same second would otherwise share a validator and a
+        client holding the first date could wrongly get a ``304`` for the
+        second content.  We therefore promote collisions to the next second.
+        """
+
+        rows = db.execute(
+            "SELECT id, created_at, last_modified FROM publications ORDER BY id"
+        ).fetchall()
+        previous = 0
+        for row in rows:
+            value = int(row["last_modified"] or 0)
+            if value <= 0:
+                value = _parse_created_at(row["created_at"])
+            value = max(value, previous + 1)
+            if value != row["last_modified"]:
+                db.execute(
+                    "UPDATE publications SET last_modified=? WHERE id=?",
+                    (value, row["id"]),
+                )
+            previous = value
+
+    def _next_last_modified(self, db: sqlite3.Connection) -> int:
+        """Return a validator strictly newer than any already recorded."""
+
+        row = db.execute(
+            "SELECT MAX(last_modified) AS value FROM publications"
+        ).fetchone()
+        previous = int(row["value"] or 0)
+        return max(int(time.time()), previous + 1)
 
     def _ensure_index_dirs(self) -> None:
         s = self.settings
@@ -254,6 +324,7 @@ class Repository:
 
     # ---------------------------------------------------------------- queries
     def _row_to_publication(self, row: sqlite3.Row) -> Publication:
+        keys = row.keys()
         return Publication(
             id=row["id"],
             created_at=row["created_at"],
@@ -263,6 +334,11 @@ class Repository:
             index_size=row["index_size"],
             package_count=row["package_count"],
             error=row["error"],
+            last_modified=(
+                int(row["last_modified"])
+                if "last_modified" in keys and row["last_modified"]
+                else _parse_created_at(row["created_at"])
+            ),
         )
 
     def list_publications(self, limit: int = 20) -> list[Publication]:
@@ -397,10 +473,12 @@ class Repository:
         packages_json = json.dumps([entry.to_dict() for _i, entry in pairs])
 
         with self._connect() as db:
+            last_modified = self._next_last_modified(db)
             cursor = db.execute(
                 "INSERT INTO publications (created_at, state, release_sha256, "
                 "index_sha256, plain_index_sha256, index_size, package_count, "
-                "packages_json) VALUES (?, 'staged', ?, ?, ?, ?, ?, ?)",
+                "packages_json, last_modified) "
+                "VALUES (?, 'staged', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     created_at,
                     release_sha,
@@ -409,6 +487,7 @@ class Repository:
                     len(index_gz),
                     len(pairs),
                     packages_json,
+                    last_modified,
                 ),
             )
             publication_id = int(cursor.lastrowid)
@@ -533,14 +612,18 @@ class Repository:
             atomic_write(release_dst, release_src.read_bytes())
 
     # ------------------------------------------------------------- file reads
-    def _fixed_path_target(self, relpath: str) -> tuple[Path, str] | None:
+    def _fixed_path_target(
+        self, relpath: str
+    ) -> tuple[Path, str, int] | None:
         """Map a fixed (mutable) path to the content-addressed file for the
         *latest committed* publication.
 
         Serving these paths from the journal rather than from whatever the
         on-disk copy currently contains means Release and Packages always
         describe the same publication, even in the microseconds after the
-        Release rename and even if a previous publication died midway.
+        Release rename and even if a previous publication died midway.  The
+        journal also supplies the ``Last-Modified`` validator, so it is stable
+        across restarts and unique per publication.
         """
 
         s = self.settings
@@ -551,21 +634,28 @@ class Repository:
             if latest is None:
                 return None
             if relpath == s.release_path:
-                return (
-                    self.export / f"{s.release_by_hash_prefix}/{latest['release_sha256']}",
-                    latest["release_sha256"],
-                )
-            if relpath == s.index_path:
+                digest = latest["release_sha256"]
+                base = s.release_by_hash_prefix
+            elif relpath == s.index_path:
                 digest = latest["index_sha256"]
+                base = s.index_by_hash_prefix
             else:
                 digest = latest["plain_index_sha256"]
-            return self.export / f"{s.index_by_hash_prefix}/{digest}", digest
+                base = s.index_by_hash_prefix
+            last_modified = int(
+                latest["last_modified"] or _parse_created_at(latest["created_at"])
+            )
+            return self.export / f"{base}/{digest}", digest, last_modified
 
     def open_file(self, relpath: str) -> FileLease | None:
         """Open a published file for serving.
 
         Returns ``None`` when the path does not exist or is not a regular file.
         The returned lease must be closed by the caller.
+
+        Mutable entry points are resolved through the journal *before* the
+        descriptor is opened, so the bytes, size, digest and ``Last-Modified``
+        handed to the client all belong to the same committed publication.
         """
 
         if not relpath or relpath.startswith("/") or "\x00" in relpath:
@@ -576,9 +666,10 @@ class Repository:
         expected_digest: str | None = None
         fixed = self._fixed_path_target(relpath)
         if fixed is not None:
-            candidate, expected_digest = fixed
+            candidate, expected_digest, fixed_last_modified = fixed
         else:
             candidate = self.export.joinpath(*parts)
+            fixed_last_modified = None
         try:
             resolved = candidate.resolve(strict=True)
             resolved.relative_to(self.export)
@@ -593,13 +684,23 @@ class Repository:
             if not stat.S_ISREG(stat_result.st_mode):
                 fh.close()
                 return None
-            etag = f'"{expected_digest}"' if expected_digest else f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+            if fixed_last_modified is not None:
+                # Content-addressed files are immutable, so the journal
+                # validator is authoritative and survives restarts.
+                etag = f'"{expected_digest}"'
+                last_modified = float(fixed_last_modified)
+                is_fixed = True
+            else:
+                etag = f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+                last_modified = stat_result.st_mtime
+                is_fixed = False
             return FileLease(
                 fh=fh,
                 size=stat_result.st_size,
                 relpath=relpath,
-                last_modified=stat_result.st_mtime,
+                last_modified=last_modified,
                 etag=etag,
+                fixed=is_fixed,
             )
         except OSError:
             fh.close()

@@ -20,7 +20,8 @@ import shutil
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from email.utils import formatdate
+from datetime import datetime, timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 
 import anyio
@@ -87,6 +88,14 @@ def _media_type(relpath: str) -> str:
 
 _STREAM_CHUNK = 256 * 1024
 
+#: Cache policy for the mutable entry points (``Release``, ``Packages``,
+#: ``Packages.gz``).  A shared cache may keep a copy, but it must revalidate
+#: with us before every reuse - a five-minute freshness window would hand a
+#: stale ``Release`` to clients after ``POST /api/publish``.
+_REVALIDATE_CACHE_CONTROL = "no-cache, must-revalidate"
+#: Immutable, content-addressed files never change, so they may be cached.
+_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
 
 async def _stream(lease) -> AsyncIterator[bytes]:  # type: ignore[no-untyped-def]
     """Yield the leased file in chunks without blocking the event loop."""
@@ -96,6 +105,101 @@ async def _stream(lease) -> AsyncIterator[bytes]:  # type: ignore[no-untyped-def
         if not chunk:
             return
         yield chunk
+
+
+def _http_date(timestamp: float) -> str:
+    return formatdate(timestamp, usegmt=True)
+
+
+def _parse_etags(value: str) -> list[str]:
+    """Split an ``If-None-Match`` header into its entity tags (weak markers
+    retained, whitespace trimmed); ``*`` yields an empty list and is handled
+    separately by the caller."""
+
+    tags: list[str] = []
+    for part in value.split(","):
+        tag = part.strip()
+        if tag:
+            tags.append(tag)
+    return tags
+
+
+def _etag_matches(header: str, etag: str) -> bool:
+    """Weak comparison of ``If-None-Match`` against the current ``ETag``."""
+
+    if header.strip() == "*":
+        return True
+    for candidate in _parse_etags(header):
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
+def _not_modified_since(header: str, last_modified: float) -> bool:
+    """Whether ``If-Modified-Since`` proves the representation is unchanged.
+
+    Dates are compared at one-second resolution (HTTP dates carry no
+    sub-second precision).  Only an equality proves that the client has seen
+    this exact version; an earlier date means the content may have changed,
+    so the caller must answer ``200``.
+    """
+
+    value = header.strip()
+    if not value:
+        return False
+    try:
+        moment = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return False
+    if moment is None:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp()) == int(last_modified)
+
+
+def _lease_headers(lease) -> dict[str, str]:  # type: ignore[no-untyped-def]
+    return {
+        "Content-Length": str(lease.size),
+        "ETag": lease.etag,
+        "Last-Modified": _http_date(lease.last_modified),
+        "Cache-Control": (
+            _REVALIDATE_CACHE_CONTROL if lease.fixed else _IMMUTABLE_CACHE_CONTROL
+        ),
+    }
+
+
+def _not_modified(lease, headers: dict[str, str]) -> Response:
+    """Build a ``304`` response; it must not carry a body or ``Content-Length``."""
+
+    body_headers = {
+        key: value
+        for key, value in headers.items()
+        if key.lower() not in ("content-length", "content-type")
+    }
+    lease.close()
+    return Response(status_code=304, headers=body_headers)
+
+
+def _is_not_modified(request: Request, lease) -> bool:  # type: ignore[no-untyped-def]
+    """Evaluate conditional request headers.
+
+    ``If-None-Match`` takes precedence over ``If-Modified-Since`` as required
+    by RFC 9110: when both are present and the ETag does not match, the
+    response must be ``200`` even if the date happens to match.  Without an
+    ``If-None-Match`` header, a matching date is accepted only when it proves
+    the content is unchanged.
+    """
+
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match is not None:
+        return _etag_matches(if_none_match, lease.etag)
+    if_modified_since = request.headers.get("if-modified-since")
+    if if_modified_since is not None:
+        return _not_modified_since(if_modified_since, lease.last_modified)
+    return False
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -235,38 +339,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {"publications": [p.to_dict() for p in repository.list_publications(50)]}
         )
 
-    def _lease_headers(lease) -> dict[str, str]:  # type: ignore[no-untyped-def]
-        return {
-            "Cache-Control": "public, max-age=300",
-            "Content-Length": str(lease.size),
-            "ETag": lease.etag,
-            "Last-Modified": formatdate(lease.last_modified, usegmt=True),
-        }
-
     @app.get("/{relpath:path}", include_in_schema=False)
-    def serve(relpath: str) -> Response:
+    def serve(request: Request, relpath: str) -> Response:
         lease = repository.open_file(relpath)
         if lease is None:
             raise HTTPException(status_code=404, detail="not found")
+        headers = _lease_headers(lease)
+        if _is_not_modified(request, lease):
+            return _not_modified(lease, headers)
         # Stream through the already-open descriptor: garbage collection may
         # unlink the name concurrently, but the inode stays readable.
         return StreamingResponse(
             _stream(lease),
             media_type=_media_type(relpath),
-            headers=_lease_headers(lease),
+            headers=headers,
             background=BackgroundTask(lease.close),
         )
 
     @app.head("/{relpath:path}", include_in_schema=False)
-    def serve_head(relpath: str) -> Response:
+    def serve_head(request: Request, relpath: str) -> Response:
         # FastAPI's router does not route HEAD to a GET catch-all path
         # operation, so HEAD is registered explicitly.
         lease = repository.open_file(relpath)
         if lease is None:
             raise HTTPException(status_code=404, detail="not found")
         headers = _lease_headers(lease)
+        if _is_not_modified(request, lease):
+            return _not_modified(lease, headers)
+        # A HEAD response carries the same headers as GET but no body.
         lease.close()
-        return Response(status_code=200, media_type=_media_type(relpath), headers=headers)
+        return Response(
+            status_code=200,
+            media_type=_media_type(relpath),
+            headers=headers,
+        )
 
     return app
 

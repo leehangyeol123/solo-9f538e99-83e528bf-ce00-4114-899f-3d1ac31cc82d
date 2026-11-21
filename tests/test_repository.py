@@ -664,3 +664,180 @@ def test_head_matches_get_for_repository_files(client):
         assert head.content == b""
         assert head.headers["content-length"] == str(len(get.content))
         assert head.headers["etag"] == get.headers["etag"]
+
+
+# --------------------------------------------------------------------------
+# Conditional requests and shared-cache behaviour for the mutable paths
+# --------------------------------------------------------------------------
+
+MUTABLE_PATHS = (
+    "/dists/stable/Release",
+    "/dists/stable/main/binary-amd64/Packages",
+    "/dists/stable/main/binary-amd64/Packages.gz",
+)
+
+
+def test_mutable_paths_must_be_revalidated(client):
+    test_client, settings = client
+    assert upload(test_client, make_batch(settings.data_dir.parent / "src")).status_code == 201
+    for path in MUTABLE_PATHS:
+        for method in (test_client.get, test_client.head):
+            response = method(path)
+            assert response.status_code == 200
+            cache_control = response.headers["cache-control"]
+            assert "no-cache" in cache_control
+            assert "must-revalidate" in cache_control
+            assert "max-age" not in cache_control or "max-age=0" in cache_control.replace(
+                " ", ""
+            )
+
+
+def test_immutable_by_hash_may_be_cached(client):
+    test_client, settings = client
+    body = upload(test_client, make_batch(settings.data_dir.parent / "src")).json()
+    digest = body["published"]["index_sha256"]
+    response = test_client.get(
+        f"/dists/stable/main/binary-amd64/by-hash/SHA256/{digest}"
+    )
+    assert response.status_code == 200
+    assert "immutable" in response.headers["cache-control"]
+
+
+def test_if_none_match_prefers_etag(client):
+    test_client, settings = client
+    assert upload(test_client, make_batch(settings.data_dir.parent / "src")).status_code == 201
+    for path in MUTABLE_PATHS:
+        get = test_client.get(path)
+        etag = get.headers["etag"]
+        matching = test_client.get(path, headers={"If-None-Match": etag})
+        assert matching.status_code == 304
+        assert matching.content == b""
+        assert "content-length" not in matching.headers
+        assert matching.headers["etag"] == etag
+        assert (
+            test_client.head(path, headers={"If-None-Match": etag}).status_code == 304
+        )
+
+        non_matching = test_client.get(path, headers={"If-None-Match": '"nope"'})
+        assert non_matching.status_code == 200
+        assert non_matching.content == get.content
+
+
+def test_if_none_match_wins_over_matching_date(client):
+    """A non-matching ETag must yield 200 even if the date seems unchanged."""
+
+    test_client, settings = client
+    assert upload(test_client, make_batch(settings.data_dir.parent / "src")).status_code == 201
+    path = "/dists/stable/Release"
+    get = test_client.get(path)
+    headers = {
+        "If-None-Match": '"stale"',
+        "If-Modified-Since": get.headers["last-modified"],
+    }
+    assert test_client.get(path, headers=headers).status_code == 200
+    headers["If-None-Match"] = get.headers["etag"]
+    assert test_client.get(path, headers=headers).status_code == 304
+
+
+def test_if_modified_since_alone(client):
+    test_client, settings = client
+    assert upload(test_client, make_batch(settings.data_dir.parent / "src")).status_code == 201
+    for path in MUTABLE_PATHS:
+        get = test_client.get(path)
+        last_modified = get.headers["last-modified"]
+        assert (
+            test_client.get(path, headers={"If-Modified-Since": last_modified}).status_code
+            == 304
+        )
+        assert (
+            test_client.head(path, headers={"If-Modified-Since": last_modified}).status_code
+            == 304
+        )
+
+
+def test_two_publications_in_same_second_get_distinct_dates(client, monkeypatch):
+    """Same-second publications must not share a Last-Modified validator."""
+
+    test_client, settings = client
+    repository: Repository = test_client.app.state.repository
+
+    fixed_time = 1_700_000_000
+    monkeypatch.setattr(storage.time, "time", lambda: fixed_time)
+    src = settings.data_dir.parent / "src"
+    assert upload(test_client, make_batch(src, "1.0.0")).status_code == 201
+    first = test_client.get("/dists/stable/Release")
+    assert upload(test_client, make_batch(src, "2.0.0")).status_code == 201
+    second = test_client.get("/dists/stable/Release")
+
+    assert first.content != second.content
+    assert first.headers["etag"] != second.headers["etag"]
+    assert first.headers["last-modified"] != second.headers["last-modified"]
+
+    # Holding only the first date must return the second body, not a 304.
+    response = test_client.get(
+        "/dists/stable/Release",
+        headers={"If-Modified-Since": first.headers["last-modified"]},
+    )
+    assert response.status_code == 200
+    assert response.content == second.content
+
+    # The date validators survive a restart, because they live in the journal.
+    row = repository.current_publication()
+    assert row is not None
+    restarted = Repository(settings)
+    assert restarted.current_publication().last_modified == row.last_modified
+    app2 = create_app(settings)
+    with TestClient(app2) as client2:
+        after = client2.get(
+            "/dists/stable/Release",
+            headers={"If-Modified-Since": first.headers["last-modified"]},
+        )
+        assert after.status_code == 200
+        assert after.content == second.content
+        same = client2.get(
+            "/dists/stable/Release",
+            headers={"If-Modified-Since": second.headers["last-modified"]},
+        )
+        assert same.status_code == 304
+        assert same.content == b""
+
+
+def test_get_body_and_etag_belong_to_same_active_publication(client):
+    """After a new publication the GET body matches its own ETag/digest."""
+
+    test_client, settings = client
+    src = settings.data_dir.parent / "src"
+    for version in ("1.0.0", "2.0.0", "3.0.0"):
+        assert upload(test_client, make_batch(src, version)).status_code == 201
+        for path, key in (
+            ("/dists/stable/Release", "release_sha256"),
+            ("/dists/stable/main/binary-amd64/Packages.gz", "index_sha256"),
+        ):
+            response = test_client.get(path)
+            assert response.status_code == 200
+            digest = sha256(response.content)
+            assert response.headers["etag"] == f'"{digest}"'
+            current = test_client.get("/api/status").json()["current"]
+            assert current[key] == digest
+
+    # Plain Packages hashes to the value Release advertises.
+    release = fetch_release(test_client)
+    plain = test_client.get("/dists/stable/main/binary-amd64/Packages")
+    assert sha256(plain.content) == release_paths(release)["main/binary-amd64/Packages"]
+
+
+def test_retained_old_indexes_still_available_by_hash(client):
+    test_client, settings = client
+    src = settings.data_dir.parent / "src"
+    indexes = []
+    for version in ("1.0.0", "2.0.0"):
+        assert upload(test_client, make_batch(src, version)).status_code == 201
+        release = fetch_release(test_client)
+        indexes.append(release_index_hash(release)[0])
+    for digest in indexes:
+        by_hash = test_client.get(
+            f"/dists/stable/main/binary-amd64/by-hash/SHA256/{digest}"
+        )
+        assert by_hash.status_code == 200
+        assert sha256(by_hash.content) == digest
+

@@ -69,6 +69,33 @@ sh scripts/e2e-apt.sh http://127.0.0.1:8080
 | 坏包 / 提交前中断两版照旧 | 上传先完整校验；任一文件非法则整批拒绝。提交中断时旧 `Release` 不变，重启后 `reconcile()` 回滚 |
 | 重启后仍可取用 | 启动时对比磁盘上 `Release` 的哈希与 journal 中 `staged` 记录：一致则补记为 `committed`，否则标记 `aborted` 并清理 |
 
+## HTTP 缓存与条件请求
+
+`Release`、`Packages`、`Packages.gz` 这三个**固定路径**随每次发布变化，
+其响应因此带 `Cache-Control: no-cache, must-revalidate`：共享缓存可以留副本，
+但**每次复用前都必须回源验证**。与之相对，`by-hash/SHA256/<digest>` 与
+pool 中的包文件内容不可变，返回 `Cache-Control: public, max-age=31536000,
+immutable`。
+
+验证逻辑（GET 与 HEAD 完全一致）：
+
+| 请求头 | 行为 |
+| --- | --- |
+| `If-None-Match` 命中当前 `ETag` | `304 Not Modified`，无正文 |
+| `If-None-Match` 存在但不匹配 | `200` + 完整正文（即使 `If-Modified-Since` 同时给出且日期相同） |
+| 只有 `If-Modified-Since`，日期能唯一确认未变 | `304 Not Modified`，无正文 |
+| 无验证头 / 日期早于当前版本 | `200` + 完整正文 |
+
+`ETag` 与 `Last-Modified` 对固定路径取自 journal 中**已提交发布**的记录，
+而非文件系统 mtime，因此：
+
+- 重启后验证器保持不变，条件请求行为不漂移；
+- `Last-Modified` 在数据库中是**严格单调且唯一**的（同一秒内的两版会顺延
+  到下一秒），只带前一版日期的客户端一定会拿到 `200` 而不是错误的 `304`；
+- `GET` 正文、`Content-Length`、`ETag` 均来自同一份内容寻址文件，切换
+  瞬间也不会出现“正文与 ETag 对不上”的组合；
+- 保留期内的旧索引仍可按 `by-hash` 取回。
+
 ### 目录结构（数据卷内）
 
 ```
@@ -80,7 +107,7 @@ sh scripts/e2e-apt.sh http://127.0.0.1:8080
 │   ├── dists/stable/main/binary-amd64/by-hash/SHA256/<index-sha256>
 │   └── pool/main/<bucket>/<pkg>/<pkg>_<ver>_<arch>_<sha16>.deb
 ├── incoming/<token>/                        # 上传暂存，发布后删除
-└── state.sqlite3                            # 发布 journal（GC 的唯一依据）
+├── state.sqlite3                            # 发布 journal（GC 与 HTTP 验证器的唯一依据）
 ```
 
 `Release` 同时列出 `Packages` 与 `Packages.gz`：APT 2.6 以未压缩名识别
@@ -95,7 +122,7 @@ sh scripts/e2e-apt.sh http://127.0.0.1:8080
 | GET | `/api/publications` | 发布历史（含 `aborted`） |
 | GET | `/docs` | 上传表单 |
 | GET | `/swagger-ui` | OpenAPI 文档 |
-| GET/HEAD | `/dists/...`、`/pool/...` | 仓库文件（只读） |
+| GET/HEAD | `/dists/...`、`/pool/...` | 仓库文件（只读，支持 `If-None-Match`/`If-Modified-Since`） |
 
 错误语义：包非法 / 重复的同名同版本 / 批次超限返回 `400`/`413`，且
 仓库状态完全不变。
@@ -128,9 +155,11 @@ sh scripts/e2e-apt.sh http://127.0.0.1:8080
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest httpx
 uvicorn app.main:app --reload          # 数据写入 ./data
-pytest -q                              # 22 项测试
+pytest -q                              # 32 项测试
 ```
 
 测试覆盖：发布/回读、旧 Release 按哈希取旧索引与旧包、同名同版本重发、
 两版保留与第三版淘汰、坏包整批拒绝、错误架构拒绝、提交前中断回滚、
-提交后崩溃恢复、下载中被 GC、Release 格式与 by-hash 服务、路径穿越。
+提交后崩溃恢复、下载中被 GC、Release 格式与 by-hash 服务、路径穿越、
+固定路径的缓存策略、`If-None-Match`/`If-Modified-Since` 条件请求、
+同一秒连续两版的验证器唯一性及重启后一致性。
